@@ -1,0 +1,528 @@
+mod composer;
+mod platform;
+mod reply;
+mod store;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+
+use composer::{Composer, Overlays};
+use platform::App;
+use store::{Snapshot, Store, Task};
+
+/// Control ChatGPT Skydive from the terminal.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show what Skydive is doing
+    Status {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give Skydive a command, starting it if needed
+    ///
+    /// While Skydive is working, the command steers the current task.
+    Send {
+        /// What Skydive should do
+        text: String,
+        /// Wait until Skydive finishes, then print its reply
+        #[arg(short, long)]
+        wait: bool,
+        /// Stop waiting after this many seconds; Skydive keeps working
+        #[arg(long, requires = "wait", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print Skydive's reply to the last command
+    ///
+    /// Reads the text Skydive has on screen, so a cleared reply cannot be read again.
+    Read {
+        /// Include text from before the last `sdctl send`
+        #[arg(long)]
+        all: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        Command::Status { json } => status(json),
+        Command::Send {
+            text,
+            wait,
+            timeout,
+            json,
+        } => send(text.trim(), wait, timeout, json),
+        Command::Read { all, json } => read(all, json),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            note(&format!("{error:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    NotRunning,
+    Idle,
+    Working,
+    Paused,
+}
+
+#[derive(Serialize)]
+struct Status {
+    state: State,
+    pid: Option<i32>,
+    version: Option<String>,
+    session: Option<i64>,
+    connected: bool,
+    task: Option<Task>,
+    draft: Option<String>,
+    notices: Vec<String>,
+}
+
+fn status(json: bool) -> Result<()> {
+    let status = current_status()?;
+    if json {
+        return print_json(&status);
+    }
+    print_status(&status);
+    Ok(())
+}
+
+fn current_status() -> Result<Status> {
+    let app = platform::running();
+    let composer = app.as_ref().and_then(|app| {
+        Composer::new(app.pid)
+            .and_then(|composer| composer.state())
+            .unwrap_or_else(|error| {
+                note(&format!("cannot read Skydive's window: {error:#}"));
+                None
+            })
+    });
+    // After the composer, so that a title shown there is already stored.
+    let snapshot = match &app {
+        Some(app) => Store::in_use(app)?
+            .map(|store| store.snapshot())
+            .transpose()?,
+        None => store::latest(&platform::task_root()?)?,
+    };
+
+    let unfinished = snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.unfinished().is_some());
+    let connected = app.as_ref().is_some_and(|app| {
+        snapshot.as_ref().and_then(|snapshot| snapshot.connected) == Some(app.pid)
+    });
+    let submitting = snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.pending_submissions > 0);
+    let state = if app.is_none() {
+        State::NotRunning
+    } else if submitting
+        || composer.as_ref().is_some_and(|composer| composer.working)
+        || (unfinished && connected)
+    {
+        State::Working
+    } else if unfinished {
+        State::Paused
+    } else {
+        State::Idle
+    };
+    let (draft, mut notices) = composer
+        .map(|composer| (composer.draft, composer.notices))
+        .unwrap_or_default();
+    notices.retain(|notice| {
+        !snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.has_title(notice))
+    });
+    Ok(Status {
+        state,
+        connected,
+        session: snapshot.as_ref().map(|snapshot| snapshot.session),
+        task: snapshot.as_ref().and_then(current_task),
+        pid: app.as_ref().map(|app| app.pid),
+        version: app.and_then(|app| app.version),
+        draft: Some(draft).filter(|draft| !draft.is_empty()),
+        notices,
+    })
+}
+
+fn print_status(status: &Status) {
+    let state = match status.state {
+        State::NotRunning => "not running",
+        State::Idle => "idle",
+        State::Working => "working",
+        State::Paused => "paused",
+    };
+    println!("state:   {state}");
+    if let Some(pid) = status.pid {
+        println!(
+            "app:     pid {pid}, version {}",
+            status.version.as_deref().unwrap_or("unknown")
+        );
+    }
+    if let Some(session) = status.session {
+        println!(
+            "session: {session}{}",
+            if status.connected { " (connected)" } else { "" }
+        );
+    }
+    if let Some(task) = &status.task {
+        println!(
+            "task:    #{} {}, {}",
+            task.id,
+            outcome(task),
+            ago(task.changed.unwrap_or(task.created))
+        );
+        for line in std::iter::once(task.title.as_str())
+            .filter(|title| !title.is_empty())
+            .chain(task.request.lines())
+        {
+            println!("         {line}");
+        }
+    }
+    if let Some(draft) = &status.draft {
+        println!("draft:   {draft}");
+    }
+    for notice in &status.notices {
+        println!("notice:  {notice}");
+    }
+}
+
+fn outcome(task: &Task) -> String {
+    match &task.reason {
+        Some(reason) => format!("{} ({reason})", task.state),
+        None => task.state.clone(),
+    }
+}
+
+fn ago(timestamp: f64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    match (now - timestamp).max(0.0) as u64 {
+        seconds @ 0..60 => format!("{seconds}s ago"),
+        seconds @ 60..3600 => format!("{}m ago", seconds / 60),
+        seconds @ 3600..86400 => format!("{}h ago", seconds / 3600),
+        seconds => format!("{}d ago", seconds / 86400),
+    }
+}
+
+fn send(request: &str, wait: bool, timeout: Option<u64>, json: bool) -> Result<()> {
+    if request.is_empty() {
+        bail!("the command is empty");
+    }
+    let app = match platform::running() {
+        Some(app) => app,
+        None => start()?,
+    };
+    let composer = Composer::new(app.pid)?;
+
+    let before = composer.overlays()?;
+    open_composer(&app, &composer)?;
+    let store = Store::in_use(&app)?
+        .context("Skydive has no task database open; finish its setup in the app first")?;
+    let last_task = store.snapshot()?.tasks.first().map_or(0, |task| task.id);
+    composer.submit(request)?;
+    if let Err(error) = save_baseline(&app, &before) {
+        note(&format!(
+            "`sdctl read` will include older replies: {error:#}"
+        ));
+    }
+
+    let accepted = poll(
+        Some(Duration::from_secs(30)),
+        Duration::from_millis(200),
+        || {
+            Ok(store
+                .snapshot()?
+                .tasks
+                .into_iter()
+                .rfind(|task| task.id > last_task && task.request.trim() == request))
+        },
+    )?;
+    let Some(accepted) = accepted else {
+        let notices = composer
+            .state()?
+            .map(|state| state.notices.join("; "))
+            .unwrap_or_default();
+        bail!(
+            "Skydive did not confirm the command; check `sdctl status` before sending it again. {notices}"
+        );
+    };
+    if !wait {
+        if json {
+            return print_json(&Reply {
+                task: Some(accepted),
+                reply: None,
+            });
+        }
+        println!("#{} accepted", accepted.id);
+        return Ok(());
+    }
+
+    let task = wait_until_done(
+        &accepted,
+        &app,
+        &store,
+        &composer,
+        timeout.map(Duration::from_secs),
+    )?;
+    let reply = settled_reply(&composer, &before)?;
+    let cut_short = task
+        .cut_short()
+        .map(|reason| format!("#{} ended early: {reason}", task.id));
+    if json {
+        print_json(&Reply {
+            task: Some(task),
+            reply,
+        })?;
+    } else if let Some(reply) = reply {
+        println!("{reply}");
+    } else if cut_short.is_none() {
+        note(&format!(
+            "#{} {}, no text reply on screen",
+            task.id,
+            outcome(&task)
+        ));
+    }
+    cut_short.map_or(Ok(()), |message| bail!(message))
+}
+
+fn open_composer(app: &App, composer: &Composer) -> Result<()> {
+    // Repeated, because Skydive ignores it while starting.
+    for _ in 0..10 {
+        platform::reopen(app)?;
+        if poll(
+            Some(Duration::from_secs(2)),
+            Duration::from_millis(200),
+            || composer.state(),
+        )?
+        .is_some()
+        {
+            return Ok(());
+        }
+    }
+    bail!("Skydive's text field did not open; finish its setup in the app first")
+}
+
+fn start() -> Result<App> {
+    platform::launch()?;
+    poll(
+        Some(Duration::from_secs(30)),
+        Duration::from_millis(200),
+        || Ok(platform::running()),
+    )?
+    .context("Skydive did not start; open it once from the ChatGPT sidebar")
+}
+
+/// Waits until no task is left, because a follow-up counts as done as soon as Skydive merges it
+/// into the running task. Returns the task that was cut short, if any, or else `sent`.
+fn wait_until_done(
+    sent: &Task,
+    app: &App,
+    store: &Store,
+    composer: &Composer,
+    timeout: Option<Duration>,
+) -> Result<Task> {
+    let id = sent.id;
+    // Titles change during a task, so earlier ones count too.
+    let mut known = HashSet::new();
+    poll(timeout, Duration::from_secs(1), || {
+        if platform::running().is_none_or(|now| now.pid != app.pid) {
+            bail!("Skydive quit or restarted before finishing #{id}");
+        }
+        let notices = composer
+            .state()?
+            .map(|state| state.notices)
+            .unwrap_or_default();
+        let snapshot = store.snapshot()?;
+        known.extend(snapshot.tasks.iter().map(|task| task.title.clone()));
+        for notice in notices {
+            if !known.contains(&notice) {
+                note(&notice);
+                known.insert(notice);
+            }
+        }
+        if snapshot.pending_submissions > 0 || snapshot.unfinished().is_some() {
+            return Ok(None);
+        }
+        let cut_short =
+            |task: &&Task| task.changed >= Some(sent.created) && task.cut_short().is_some();
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(cut_short)
+            .or(snapshot.tasks.iter().find(|task| task.id == id));
+        Ok(task.cloned())
+    })?
+    .with_context(|| {
+        format!("Skydive is still working on #{id}; use `sdctl status` and `sdctl read` later")
+    })
+}
+
+/// The reply can still be drawing when the task turns done, so this waits for two equal reads.
+/// Counted in reads, because the first recognition after a while can take 20 s.
+fn settled_reply(composer: &Composer, before: &Overlays) -> Result<Option<String>> {
+    let mut last = String::new();
+    for _ in 0..8 {
+        let current = new_text(&composer.overlays()?, before)?;
+        if !current.is_empty() && current == last {
+            break;
+        }
+        last = current;
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    Ok(Some(last).filter(|last| !last.is_empty()))
+}
+
+fn read(all: bool, json: bool) -> Result<()> {
+    let app = platform::running().context("Skydive is not running")?;
+    let composer = Composer::new(app.pid)?;
+    let now = composer.overlays()?;
+    let before = if all {
+        Overlays::new()
+    } else {
+        load_baseline(&app)?
+    };
+    let reply = new_text(&now, &before)?;
+    let snapshot = Store::in_use(&app)?
+        .map(|store| store.snapshot())
+        .transpose()?;
+    if snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.unfinished().is_some())
+    {
+        note("Skydive is still working; the reply may be incomplete");
+    }
+
+    if json {
+        let reply = Some(reply).filter(|reply| !reply.is_empty());
+        return print_json(&Reply {
+            task: snapshot.as_ref().and_then(current_task),
+            reply,
+        });
+    }
+    if !reply.is_empty() {
+        println!("{reply}");
+    } else if !before.is_empty() && !new_text(&now, &Overlays::new())?.is_empty() {
+        bail!("no reply to the last command on screen; `sdctl read --all` shows older text");
+    } else {
+        bail!("Skydive has no text on screen");
+    }
+    Ok(())
+}
+
+fn new_text(now: &Overlays, before: &Overlays) -> Result<String> {
+    let texts: Vec<String> = now
+        .iter()
+        .map(|(display, capture)| reply::read(capture, before.get(display)))
+        .collect::<Result<_>>()?;
+    Ok(texts
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n"))
+}
+
+fn save_baseline(app: &App, before: &Overlays) -> Result<()> {
+    let baselines = platform::cache_dir()?.join("baseline");
+    if baselines.exists() {
+        std::fs::remove_dir_all(&baselines)?;
+    }
+    let directory = baseline_dir(app)?;
+    std::fs::create_dir_all(&directory)?;
+    for (display, capture) in before {
+        capture.save(directory.join(format!(
+            "{}.png",
+            display.map(|side| side.to_string()).join("_")
+        )))?;
+    }
+    Ok(())
+}
+
+fn load_baseline(app: &App) -> Result<Overlays> {
+    let directory = baseline_dir(app)?;
+    if !directory.exists() {
+        return Ok(Overlays::new());
+    }
+    let mut overlays = Overlays::new();
+    for file in std::fs::read_dir(directory)? {
+        let path = file?.path();
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let sides: Vec<i64> = name
+            .split('_')
+            .filter_map(|side| side.parse().ok())
+            .collect();
+        if let Ok(display) = sides.try_into() {
+            overlays.insert(display, image::open(&path)?.into_rgba8());
+        }
+    }
+    Ok(overlays)
+}
+
+fn baseline_dir(app: &App) -> Result<PathBuf> {
+    Ok(platform::cache_dir()?
+        .join("baseline")
+        .join(app.pid.to_string()))
+}
+
+#[derive(Serialize)]
+struct Reply {
+    task: Option<Task>,
+    reply: Option<String>,
+}
+
+fn current_task(snapshot: &Snapshot) -> Option<Task> {
+    snapshot.unfinished().or(snapshot.tasks.first()).cloned()
+}
+
+fn poll<T>(
+    limit: Option<Duration>,
+    interval: Duration,
+    mut body: impl FnMut() -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let start = Instant::now();
+    loop {
+        if let Some(value) = body()? {
+            return Ok(Some(value));
+        }
+        if limit.is_some_and(|limit| start.elapsed() >= limit) {
+            return Ok(None);
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn note(message: &str) {
+    eprintln!("sdctl: {}", message.trim_end());
+}

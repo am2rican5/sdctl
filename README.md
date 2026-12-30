@@ -1,0 +1,114 @@
+# sdctl
+
+Control [ChatGPT Skydive](https://learn.chatgpt.com/docs/features/skydive) from the terminal: see what it is doing, give it commands, and read its replies.
+
+```console
+$ sdctl send --wait "Open Calculator and work out 128 × 46. Tell me the result as text."
+5,888
+```
+
+sdctl is an unofficial tool. It is not affiliated with or endorsed by OpenAI, and it relies on parts of Skydive that are not a public API, so a Skydive update can break it.
+
+## Requirements
+
+- A Mac with the ChatGPT desktop app, and Skydive set up in it. Skydive itself needs macOS 26 or later and an eligible plan.
+- [cua-driver](https://cua.ai/docs/cua-driver), which sdctl uses to reach Skydive's window. It holds the Accessibility and Screen Recording permissions, so your terminal does not need them.
+- Rust 1.89 or later, to build sdctl.
+
+Tested with Skydive 26.1222 on macOS 27 and Apple silicon. Windows is not supported yet.
+
+## Install
+
+```sh
+/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
+cua-driver permissions grant
+
+cargo install --locked --git https://github.com/am2rican5/sdctl
+```
+
+Do not use `cargo install sdctl`: that name on crates.io belongs to an unrelated project.
+
+## Usage
+
+### Send a command
+
+```sh
+sdctl send "Turn on dark mode"              # returns once Skydive accepts the command
+sdctl send --wait "Turn on dark mode"       # waits until it is done, then prints the reply
+sdctl send --wait --timeout 60 "..."        # stops waiting after 60 seconds; Skydive keeps working
+```
+
+`send` starts Skydive if it is not running. While Skydive is working, the command steers the current task. The app you are using stays in front, except on a cold start, which brings up ChatGPT.
+
+If Skydive's text field holds a draft you have not sent, `send` refuses instead of overwriting it.
+
+### Check the status
+
+```console
+$ sdctl status
+state:   working
+app:     pid 80130, version 26.1222.1002638
+session: 17 (connected)
+task:    #22 active, 4s ago
+         Add 1 to 60
+         Clear Calculator, then add every number from 1 to 60
+```
+
+| State | Meaning |
+|---|---|
+| `idle` | Ready for a command |
+| `working` | Working on a task |
+| `paused` | A task is unfinished, but Skydive is not connected |
+| `not running` | Skydive is closed |
+
+Usage warnings, errors and prompts from Skydive appear as `notice:` lines. Answer them in Skydive itself; sdctl cannot approve actions.
+
+### Read the reply
+
+```sh
+sdctl read          # the reply to the last command
+sdctl read --all    # everything Skydive has on screen, including older replies
+```
+
+### Scripting
+
+Every command takes `--json`. `status` prints `state`, `pid`, `version`, `session`, `connected`, `task`, `draft` and `notices`. `send` and `read` print `task` and `reply`.
+
+The exit status is 0 on success, 1 on failure, and 2 for invalid arguments. `send --wait` also fails when the task is cut short or the timeout passes. `read` fails when there is no new reply, unless you use `--json`, where `reply` is `null`.
+
+## How it works
+
+| | Source |
+|---|---|
+| Status | Skydive's local task database, opened read-only |
+| Commands | Skydive's text field, through cua-driver |
+| Replies | A capture of Skydive's own overlay window, read with Apple's on-device text recognition |
+
+Replies come from the screen because Skydive stores the conversation encrypted.
+
+## Limitations
+
+- A reply that has been cleared from the screen cannot be read again.
+- Text recognition can make mistakes, mostly where Skydive draws several notes on top of each other.
+- The first `read` after installing can take around 20 seconds while macOS prepares text recognition. After that it takes about a second.
+
+## Safety and privacy
+
+Skydive controls your Mac and sends a live view of your screen to OpenAI while it works, and every command counts toward your plan's usage. Press <kbd>Esc</kbd> twice to stop it.
+
+sdctl makes no network requests of its own. It keeps one capture of Skydive's overlay per display in `~/Library/Caches/sdctl`, to tell new replies from old ones, and replaces it with every `send`.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets
+```
+
+### Porting
+
+Everything specific to macOS is in `src/platform/macos.rs`. To support another system, add a file next to it with the same public functions and select it in `src/platform/mod.rs`.
+
+## License
+
+[MIT](LICENSE)
