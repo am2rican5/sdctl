@@ -103,6 +103,8 @@ Replies come from the screen because Skydive stores the conversation encrypted.
 ## Limitations
 
 - A reply that has been cleared from the screen cannot be read again.
+- Skydive can hide a reply when you switch to another app, and sometimes finishes without showing one. `send --wait` then says that there is no text reply. Try `sdctl read`, or ask again.
+- The screen has to be unlocked to send commands.
 - Text recognition can make mistakes, mostly where Skydive draws several notes on top of each other.
 - The first `read` after installing can take around 20 seconds while macOS prepares text recognition. After that it takes about a second.
 

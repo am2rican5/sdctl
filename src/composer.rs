@@ -135,10 +135,13 @@ impl Composer {
     }
 
     /// The windows Skydive draws replies on are untitled, float above other apps and cover a
-    /// display; the other untitled windows are small controls.
+    /// display; the other untitled windows are small controls. The window for Skydive's own cursor
+    /// looks the same, but floats higher.
     pub fn overlays(&self) -> Result<Overlays> {
         let mut captures = Overlays::new();
-        for window in self.windows()? {
+        let mut windows = self.windows()?;
+        windows.sort_by_key(|window| window["layer"].as_i64());
+        for window in windows {
             let bounds = ["x", "y", "width", "height"]
                 .map(|side| window["bounds"][side].as_f64().unwrap_or_default() as i64);
             let is_overlay = window["title"] == ""
@@ -146,6 +149,7 @@ impl Composer {
                 && bounds[2] >= 640
                 && bounds[3] >= 480;
             if let Some(id) = window["window_id"].as_i64().filter(|_| is_overlay)
+                && !captures.contains_key(&bounds)
                 && let Some(capture) = self.capture(id)?
             {
                 captures.insert(bounds, capture);

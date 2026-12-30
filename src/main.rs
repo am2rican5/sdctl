@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use image::RgbaImage;
 use serde::Serialize;
 
 use composer::{Composer, Overlays};
@@ -248,6 +249,10 @@ fn send(request: &str, wait: bool, timeout: Option<u64>, json: bool) -> Result<(
         .context("Skydive has no task database open; finish its setup in the app first")?;
     let last_task = store.snapshot()?.tasks.first().map_or(0, |task| task.id);
     composer.submit(request)?;
+    let before = match composer.overlays() {
+        Ok(after) => fuller(before, after),
+        Err(_) => before,
+    };
     if let Err(error) = save_baseline(&app, &before) {
         note(&format!(
             "`sdctl read` will include older replies: {error:#}"
@@ -327,7 +332,9 @@ fn open_composer(app: &App, composer: &Composer) -> Result<()> {
             return Ok(());
         }
     }
-    bail!("Skydive's text field did not open; finish its setup in the app first")
+    bail!(
+        "Skydive's text field did not open; unlock the screen, or finish Skydive's setup in the app"
+    )
 }
 
 fn start() -> Result<App> {
@@ -385,11 +392,14 @@ fn wait_until_done(
     })
 }
 
-/// The reply can still be drawing when the task turns done, so this waits for two equal reads.
-/// Counted in reads, because the first recognition after a while can take 20 s.
+/// Skydive draws the reply up to a few seconds after the task is done, so this waits for two equal
+/// reads. Not only by time, because the first recognition after a while can take 20 s.
 fn settled_reply(composer: &Composer, before: &Overlays) -> Result<Option<String>> {
+    let start = Instant::now();
     let mut last = String::new();
-    for _ in 0..8 {
+    let mut reads = 0;
+    while reads < 4 || start.elapsed() < Duration::from_secs(10) {
+        reads += 1;
         let current = new_text(&composer.overlays()?, before)?;
         if !current.is_empty() && current == last {
             break;
@@ -403,13 +413,21 @@ fn settled_reply(composer: &Composer, before: &Overlays) -> Result<Option<String
 fn read(all: bool, json: bool) -> Result<()> {
     let app = platform::running().context("Skydive is not running")?;
     let composer = Composer::new(app.pid)?;
-    let now = composer.overlays()?;
     let before = if all {
         Overlays::new()
     } else {
         load_baseline(&app)?
     };
-    let reply = new_text(&now, &before)?;
+    let mut now = composer.overlays()?;
+    let mut reply = new_text(&now, &before)?;
+    for _ in 0..4 {
+        if !reply.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        now = composer.overlays()?;
+        reply = new_text(&now, &before)?;
+    }
     let snapshot = Store::in_use(&app)?
         .map(|store| store.snapshot())
         .transpose()?;
@@ -447,6 +465,17 @@ fn new_text(now: &Overlays, before: &Overlays) -> Result<String> {
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n"))
+}
+
+/// Skydive hides its notes for a moment when another app comes to the front.
+fn fuller(mut first: Overlays, second: Overlays) -> Overlays {
+    let drawn = |capture: &RgbaImage| capture.pixels().filter(|pixel| pixel[3] > 0).count();
+    for (display, capture) in second {
+        if first.get(&display).map_or(0, drawn) <= drawn(&capture) {
+            first.insert(display, capture);
+        }
+    }
+    first
 }
 
 fn save_baseline(app: &App, before: &Overlays) -> Result<()> {
