@@ -11,18 +11,32 @@ sdctl is an unofficial tool. It is not affiliated with or endorsed by OpenAI, an
 
 ## Requirements
 
-- A Mac with the ChatGPT desktop app, and Skydive set up in it. Skydive itself needs macOS 26 or later and an eligible plan.
+- A Mac with Apple silicon and the ChatGPT desktop app, with Skydive set up in it. Skydive itself needs macOS 26 or later and an eligible plan.
 - [cua-driver](https://cua.ai/docs/cua-driver), which sdctl uses to reach Skydive's window. It holds the Accessibility and Screen Recording permissions, so your terminal does not need them.
-- Rust 1.89 or later, to build sdctl.
 
-Tested with Skydive 26.1222 on macOS 27 and Apple silicon. Windows is not supported yet.
+Tested with Skydive 26.1222 on macOS 27. Windows is not supported yet.
 
 ## Install
+
+Set up cua-driver first:
 
 ```sh
 /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
 cua-driver permissions grant
+```
 
+Then install the latest [release](https://github.com/am2rican5/sdctl/releases) to `~/.local/bin`, which has to be on your `PATH`:
+
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/am2rican5/sdctl/releases/latest/download/sdctl-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/bin sdctl
+```
+
+The binary is not notarized. If you download it with a browser instead, macOS blocks it until you run `xattr -d com.apple.quarantine sdctl`.
+
+Or build it with Rust 1.89 or later:
+
+```sh
 cargo install --locked --git https://github.com/am2rican5/sdctl
 ```
 
@@ -104,6 +118,8 @@ sdctl makes no network requests of its own. It keeps one capture of Skydive's ov
 cargo test
 cargo clippy --all-targets
 ```
+
+To publish a release, set the version in `Cargo.toml`, commit it, and push a matching tag such as `v0.1.0`. GitHub Actions tests, builds and publishes it.
 
 ### Porting
 

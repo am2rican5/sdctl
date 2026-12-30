@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  COPYFILE_DISABLE: 1
+  TARGET: aarch64-apple-darwin
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: Check that the tag matches the version
+        run: test "$TAG" = "v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+      - name: Test
+        run: cargo test --release --locked --target "$TARGET"
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Package
+        run: |
+          mkdir dist
+          cp "target/$TARGET/release/sdctl" LICENSE dist/
+          test "$(dist/sdctl --version)" = "sdctl ${TAG#v}"
+          codesign --verify --strict dist/sdctl
+          tar -czf "sdctl-$TARGET.tar.gz" -C dist sdctl LICENSE
+          shasum -a 256 "sdctl-$TARGET.tar.gz" > "sdctl-$TARGET.sha256"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" --verify-tag --generate-notes "sdctl-$TARGET.tar.gz" "sdctl-$TARGET.sha256"
