@@ -6,6 +6,8 @@ mod store;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Once;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -278,6 +280,10 @@ fn send(request: &str, wait: bool, timeout: Option<u64>, json: bool) -> Result<(
     let composer = Composer::new(app.pid)?;
 
     let before = composer.overlays()?;
+    if wait {
+        // Prepares text recognition, which can take longer than the reply stays on screen.
+        new_text(&before, &Overlays::new())?;
+    }
     open_composer(&app, &composer)?;
     let store = Store::in_use(&app)?
         .context("Skydive has no task database open; finish its setup in the app first")?;
@@ -523,19 +529,24 @@ fn wait_until_done(
     })
 }
 
-/// Skydive draws the reply up to a few seconds after the task is done, so this waits for two equal
-/// reads. Not only by time, because the first recognition after a while can take 20 s.
+/// Skydive draws the reply up to a few seconds after the task is done and types it out with short
+/// pauses, so this waits until it stays the same. Not only by time, because reading can be slow.
 fn settled_reply(composer: &Composer, before: &Overlays) -> Result<Option<String>> {
     let start = Instant::now();
     let mut last = String::new();
+    let mut changed = start;
     let mut reads = 0;
     while reads < 4 || start.elapsed() < Duration::from_secs(10) {
         reads += 1;
         let current = new_text(&composer.overlays()?, before)?;
-        if !current.is_empty() && current == last {
-            break;
+        if !current.is_empty() {
+            if current != last {
+                last = current;
+                changed = Instant::now();
+            } else if changed.elapsed() >= Duration::from_secs(2) {
+                break;
+            }
         }
-        last = current;
         std::thread::sleep(Duration::from_millis(400));
     }
     Ok(Some(last).filter(|last| !last.is_empty()))
@@ -587,15 +598,34 @@ fn read(all: bool, json: bool) -> Result<()> {
 }
 
 fn new_text(now: &Overlays, before: &Overlays) -> Result<String> {
-    let texts: Vec<String> = now
-        .iter()
-        .map(|(display, capture)| reply::read(capture, before.get(display)))
-        .collect::<Result<_>>()?;
+    let texts: Vec<String> = explain_delay(|| {
+        now.iter()
+            .map(|(display, capture)| reply::read(capture, before.get(display)))
+            .collect::<Result<_>>()
+    })?;
     Ok(texts
         .into_iter()
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n"))
+}
+
+/// macOS prepares text recognition again for every new build of sdctl, which looks like a hang.
+fn explain_delay<T>(work: impl FnOnce() -> T) -> T {
+    static EXPLAINED: Once = Once::new();
+    let (working, done) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if done.recv_timeout(Duration::from_secs(5)) == Err(RecvTimeoutError::Timeout) {
+            EXPLAINED.call_once(|| {
+                note(
+                    "reading the screen takes longer than usual; the first time after installing or updating sdctl, macOS needs about a minute to prepare text recognition",
+                );
+            });
+        }
+    });
+    let result = work();
+    drop(working);
+    result
 }
 
 /// Skydive hides its notes for a moment when another app comes to the front.

@@ -84,7 +84,7 @@ pub fn detach(command: &mut Command) -> &mut Command {
     command.process_group(0)
 }
 
-/// Vision keeps its compiled models here too; deleting them costs 20 s on the next recognition.
+/// Vision keeps its compiled models here too; without them the next recognition takes a minute.
 pub fn cache_dir() -> Result<PathBuf> {
     Ok(library()?.join("Caches/sdctl"))
 }

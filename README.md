@@ -124,7 +124,7 @@ Replies come from the screen because Skydive stores the conversation encrypted.
 - The screen has to be unlocked to send commands or to switch the microphone.
 - If you stop Skydive while it is still connecting the microphone, macOS can keep the microphone in use, even after you quit Skydive. `sdctl mic off` waits for the connection instead, so it can take a few seconds. To free a stuck microphone, log out or run `killall -9 replayd`, which also interrupts screen sharing and recording.
 - Text recognition can make mistakes, mostly where Skydive draws several notes on top of each other.
-- The first `read` after installing can take around 20 seconds while macOS prepares text recognition. After that it takes about a second.
+- The first `send --wait` or `read` after installing or updating sdctl can take about a minute longer while macOS prepares text recognition. sdctl says so when that happens.
 
 ## Safety and privacy
 
