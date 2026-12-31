@@ -9,11 +9,11 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use image::RgbaImage;
 use serde::Serialize;
 
-use composer::{Composer, Overlays};
+use composer::{Composer, Mic, Overlays};
 use platform::App;
 use store::{Snapshot, Store, Task};
 
@@ -60,6 +60,22 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Turn the microphone on or off
+    ///
+    /// While it is on, Skydive sends what it hears to OpenAI, which counts toward your usage.
+    /// Turning it on starts Skydive if needed. Turning it off does not stop the current task.
+    Mic {
+        switch: Switch,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 fn main() -> ExitCode {
@@ -72,6 +88,7 @@ fn main() -> ExitCode {
             json,
         } => send(text.trim(), wait, timeout, json),
         Command::Read { all, json } => read(all, json),
+        Command::Mic { switch, json } => mic(switch == Switch::On, json),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -98,6 +115,7 @@ struct Status {
     version: Option<String>,
     session: Option<i64>,
     connected: bool,
+    mic: Option<Mic>,
     task: Option<Task>,
     draft: Option<String>,
     notices: Vec<String>,
@@ -151,6 +169,10 @@ fn current_status() -> Result<Status> {
     } else {
         State::Idle
     };
+    let mic = match &app {
+        Some(_) => composer.as_ref().and_then(|composer| composer.mic),
+        None => Some(Mic::Off),
+    };
     let (draft, mut notices) = composer
         .map(|composer| (composer.draft, composer.notices))
         .unwrap_or_default();
@@ -162,11 +184,12 @@ fn current_status() -> Result<Status> {
     Ok(Status {
         state,
         connected,
+        mic,
         session: snapshot.as_ref().map(|snapshot| snapshot.session),
         task: snapshot.as_ref().and_then(current_task),
         pid: app.as_ref().map(|app| app.pid),
         version: app.and_then(|app| app.version),
-        draft: Some(draft).filter(|draft| !draft.is_empty()),
+        draft: draft.filter(|draft| !draft.is_empty()),
         notices,
     })
 }
@@ -191,6 +214,9 @@ fn print_status(status: &Status) {
             if status.connected { " (connected)" } else { "" }
         );
     }
+    if let Some(mic) = status.mic.filter(|_| status.pid.is_some()) {
+        println!("mic:     {}", mic_name(mic));
+    }
     if let Some(task) = &status.task {
         println!(
             "task:    #{} {}, {}",
@@ -210,6 +236,14 @@ fn print_status(status: &Status) {
     }
     for notice in &status.notices {
         println!("notice:  {notice}");
+    }
+}
+
+fn mic_name(mic: Mic) -> &'static str {
+    match mic {
+        Mic::Off => "off",
+        Mic::Connecting => "connecting",
+        Mic::On => "on",
     }
 }
 
@@ -325,7 +359,7 @@ fn open_composer(app: &App, composer: &Composer) -> Result<()> {
         if poll(
             Some(Duration::from_secs(2)),
             Duration::from_millis(200),
-            || composer.state(),
+            || Ok(composer.state()?.filter(|state| state.draft.is_some())),
         )?
         .is_some()
         {
@@ -335,6 +369,103 @@ fn open_composer(app: &App, composer: &Composer) -> Result<()> {
     bail!(
         "Skydive's text field did not open; unlock the screen, or finish Skydive's setup in the app"
     )
+}
+
+#[derive(Serialize)]
+struct MicReport {
+    mic: Mic,
+}
+
+fn mic(on: bool, json: bool) -> Result<()> {
+    let target = if on { Mic::On } else { Mic::Off };
+    match platform::running() {
+        Some(app) => switch_mic(&app, target)?,
+        None if on => switch_mic(&start()?, target)?,
+        None => {}
+    }
+    if !on {
+        platform::reset_input_mode()
+            .context("the microphone is off, but may turn on when Skydive opens again")?;
+    }
+    if json {
+        return print_json(&MicReport { mic: target });
+    }
+    println!("microphone {}", mic_name(target));
+    Ok(())
+}
+
+fn switch_mic(app: &App, target: Mic) -> Result<()> {
+    let composer = Composer::new(app.pid)?;
+    let on = target == Mic::On;
+    let mut acted: Option<Instant> = None;
+    let mut last = None;
+    let switched = poll(
+        Some(Duration::from_secs(60)),
+        Duration::from_millis(200),
+        || {
+            last = composer.state()?.and_then(|state| state.mic);
+            if last == Some(target) {
+                return Ok(Some(()));
+            }
+            // Skydive can keep the microphone captured when a connection is cancelled, so it has
+            // to finish connecting before it is turned off.
+            if last != Some(Mic::Connecting)
+                && acted.is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+            {
+                let buttons: &[&str] = if on {
+                    &["Speak to Skydive", "Unmute microphone"]
+                } else if is_idle(app, &composer)? {
+                    &["Stop Skydive"]
+                } else {
+                    &["Mute microphone"]
+                };
+                if !composer.press(buttons)? {
+                    open_composer(app, &composer)?;
+                    composer.press(buttons)?;
+                }
+                acted = Some(Instant::now());
+            }
+            Ok(None)
+        },
+    )?;
+    if switched.is_some() {
+        if !on {
+            release_mic(app, &composer)?;
+        }
+        return Ok(());
+    }
+    match last {
+        Some(Mic::Connecting) => bail!(
+            "Skydive is still connecting the microphone and may start listening; check `sdctl status`"
+        ),
+        _ if on => bail!(
+            "the microphone did not turn on; check that Skydive may use it in System Settings"
+        ),
+        _ => bail!("the microphone may still be on; mute it in Skydive"),
+    }
+}
+
+/// Muting can leave the microphone captured. Stopping frees it, but also ends the current task.
+fn release_mic(app: &App, composer: &Composer) -> Result<()> {
+    if is_idle(app, composer)? {
+        composer.press(&["Stop Skydive"])?;
+    } else {
+        note(
+            "Skydive is muted, but macOS may show the microphone in use; run `sdctl mic off` again after the task",
+        );
+    }
+    Ok(())
+}
+
+fn is_idle(app: &App, composer: &Composer) -> Result<bool> {
+    let working = composer.state()?.is_some_and(|state| state.working);
+    let snapshot = Store::in_use(app)?
+        .map(|store| store.snapshot())
+        .transpose()?;
+    Ok(!working
+        && snapshot.is_none_or(|snapshot| {
+            snapshot.pending_submissions == 0 && snapshot.unfinished().is_none()
+        }))
 }
 
 fn start() -> Result<App> {

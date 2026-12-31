@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use image::RgbaImage;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::platform;
@@ -16,8 +17,18 @@ pub struct Composer {
     driver: Driver,
 }
 
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mic {
+    Off,
+    Connecting,
+    On,
+}
+
 pub struct ComposerState {
-    pub draft: String,
+    /// `None` while the text field is not open.
+    pub draft: Option<String>,
+    pub mic: Option<Mic>,
     pub working: bool,
     pub notices: Vec<String>,
 }
@@ -26,12 +37,47 @@ pub struct ComposerState {
 /// IDs stay the same when Skydive recreates an overlay.
 pub type Overlays = BTreeMap<[i64; 4], RgbaImage>;
 
+struct Window {
+    id: i64,
+    elements: Vec<Value>,
+    observations: Vec<Value>,
+}
+
 struct Field {
     window: i64,
     token: String,
     text: String,
     placeholder: String,
-    observations: Vec<Value>,
+}
+
+impl Window {
+    fn field(&self) -> Option<Field> {
+        self.elements
+            .iter()
+            .find(|row| row["role"] == "AXTextArea")
+            .map(|row| Field {
+                window: self.id,
+                token: string(&row["element_token"]),
+                text: string(&row["value"]),
+                placeholder: string(&row["placeholder"]),
+            })
+    }
+
+    fn buttons(&self) -> impl Iterator<Item = &Value> {
+        self.elements.iter().filter(|row| row["role"] == "AXButton")
+    }
+
+    fn mic(&self) -> Option<Mic> {
+        self.buttons().find_map(|button| {
+            match (button["label"].as_str()?, button["value"].as_str()) {
+                ("Speak to Skydive" | "Unmute microphone", _) => Some(Mic::Off),
+                ("Expand voice input", Some("Microphone muted")) => Some(Mic::Off),
+                ("Mute microphone", _) | ("Expand voice input", Some("Listening")) => Some(Mic::On),
+                ("Cancel voice connection" | "Expand voice input", _) => Some(Mic::Connecting),
+                _ => None,
+            }
+        })
+    }
 }
 
 impl Composer {
@@ -43,23 +89,45 @@ impl Composer {
     }
 
     pub fn state(&self) -> Result<Option<ComposerState>> {
-        Ok(self.field()?.map(|field| {
+        Ok(self.window()?.map(|window| {
+            let field = window.field();
             let of_role = |role: &'static str| {
-                field
+                window
                     .observations
                     .iter()
                     .filter(move |row| row["role"] == role)
             };
             ComposerState {
                 working: of_role("AXUnknown").any(|row| row["label"] == "Working"),
-                notices: of_role("AXStaticText")
-                    .filter_map(|row| row["value"].as_str())
-                    .filter(|text| *text != field.placeholder)
-                    .map(str::to_owned)
-                    .collect(),
-                draft: field.text,
+                // Without the text field, its placeholder cannot be told from a notice.
+                notices: field.as_ref().map_or_else(Vec::new, |field| {
+                    of_role("AXStaticText")
+                        .filter_map(|row| row["value"].as_str())
+                        .filter(|text| *text != field.placeholder)
+                        .map(str::to_owned)
+                        .collect()
+                }),
+                mic: window.mic(),
+                draft: field.map(|field| field.text),
             }
         }))
+    }
+
+    /// Presses the first button that has one of these labels. Returns false if there is none.
+    pub fn press(&self, labels: &[&str]) -> Result<bool> {
+        let Some(window) = self.window()? else {
+            return Ok(false);
+        };
+        let Some(button) = window.buttons().find(|button| {
+            button["label"]
+                .as_str()
+                .is_some_and(|label| labels.contains(&label))
+        }) else {
+            return Ok(false);
+        };
+        self.driver
+            .call("click", json!({ "element_token": button["element_token"] }))?;
+        Ok(true)
     }
 
     pub fn submit(&self, text: &str) -> Result<()> {
@@ -104,6 +172,10 @@ impl Composer {
     }
 
     fn field(&self) -> Result<Option<Field>> {
+        Ok(self.window()?.and_then(|window| window.field()))
+    }
+
+    fn window(&self) -> Result<Option<Window>> {
         let windows = self.windows()?;
         let Some(window) = windows
             .iter()
@@ -121,17 +193,11 @@ impl Composer {
         let Some(tree) = self.driver.call_window("get_window_state", query)? else {
             return Ok(None);
         };
-        let string = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        Ok(rows(&tree["elements"])
-            .iter()
-            .find(|row| row["role"] == "AXTextArea")
-            .map(|row| Field {
-                window,
-                token: string(&row["element_token"]),
-                text: string(&row["value"]),
-                placeholder: string(&row["placeholder"]),
-                observations: rows(&tree["observations"]).to_vec(),
-            }))
+        Ok(Some(Window {
+            id: window,
+            elements: rows(&tree["elements"]).to_vec(),
+            observations: rows(&tree["observations"]).to_vec(),
+        }))
     }
 
     /// The windows Skydive draws replies on are untitled, float above other apps and cover a
@@ -193,6 +259,10 @@ impl Drop for Composer {
 
 fn rows(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn string(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_owned()
 }
 
 struct Driver {

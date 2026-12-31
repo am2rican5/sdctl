@@ -52,6 +52,18 @@ fn open(target: &OsStr) -> Result<()> {
     Ok(())
 }
 
+/// Skydive opens in the input mode it used last, so voice would turn the microphone on again.
+pub fn reset_input_mode() -> Result<()> {
+    let output = Command::new("/usr/bin/defaults")
+        .args(["write", "com.openai.sky.dive", "skydive.launcherInput"])
+        .args(["-string", "text"])
+        .output()?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
+}
+
 pub fn open_store(app: &App) -> Result<Option<PathBuf>> {
     // -nP skips host and port lookups. The exit status also reports unrelated unreadable files.
     let output = Command::new("/usr/sbin/lsof")

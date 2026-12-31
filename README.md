@@ -1,6 +1,6 @@
 # sdctl
 
-Control [ChatGPT Skydive](https://learn.chatgpt.com/docs/features/skydive) from the terminal: see what it is doing, give it commands, and read its replies.
+Control [ChatGPT Skydive](https://learn.chatgpt.com/docs/features/skydive) from the terminal: see what it is doing, give it commands, read its replies, and turn its microphone on or off.
 
 ```console
 $ sdctl send --wait "Open Calculator and work out 128 × 46. Tell me the result as text."
@@ -63,6 +63,7 @@ $ sdctl status
 state:   working
 app:     pid 80130, version 26.1222.1002638
 session: 17 (connected)
+mic:     off
 task:    #22 active, 4s ago
          Add 1 to 60
          Clear Calculator, then add every number from 1 to 60
@@ -75,6 +76,8 @@ task:    #22 active, 4s ago
 | `paused` | A task is unfinished, but Skydive is not connected |
 | `not running` | Skydive is closed |
 
+`mic:` is `on`, `connecting` or `off`. It is left out while Skydive's text field is hidden.
+
 Usage warnings, errors and prompts from Skydive appear as `notice:` lines. Answer them in Skydive itself; sdctl cannot approve actions.
 
 ### Read the reply
@@ -84,9 +87,22 @@ sdctl read          # the reply to the last command
 sdctl read --all    # everything Skydive has on screen, including older replies
 ```
 
+### Turn the microphone on or off
+
+```sh
+sdctl mic on     # returns once Skydive is listening
+sdctl mic off    # returns once it has stopped listening; a running task continues
+```
+
+`mic on` starts Skydive if it is not running. The first time, macOS asks whether Skydive may use the microphone.
+
+Skydive remembers that you used voice and starts listening again the next time it opens, also when `sdctl send` opens it. `sdctl mic off` resets that too, even while Skydive is closed.
+
+During a task, `mic off` only mutes Skydive, and macOS may still show the microphone in use. Run it again after the task to be sure that the microphone is released.
+
 ### Scripting
 
-Every command takes `--json`. `status` prints `state`, `pid`, `version`, `session`, `connected`, `task`, `draft` and `notices`. `send` and `read` print `task` and `reply`.
+Every command takes `--json`. `status` prints `state`, `pid`, `version`, `session`, `connected`, `mic`, `task`, `draft` and `notices`. `send` and `read` print `task` and `reply`. `mic` prints `mic`.
 
 The exit status is 0 on success, 1 on failure, and 2 for invalid arguments. `send --wait` also fails when the task is cut short or the timeout passes. `read` fails when there is no new reply, unless you use `--json`, where `reply` is `null`.
 
@@ -97,6 +113,7 @@ The exit status is 0 on success, 1 on failure, and 2 for invalid arguments. `sen
 | Status | Skydive's local task database, opened read-only |
 | Commands | Skydive's text field, through cua-driver |
 | Replies | A capture of Skydive's own overlay window, read with Apple's on-device text recognition |
+| Microphone | The microphone and Stop buttons next to Skydive's text field, through cua-driver, and Skydive's saved input mode |
 
 Replies come from the screen because Skydive stores the conversation encrypted.
 
@@ -104,13 +121,14 @@ Replies come from the screen because Skydive stores the conversation encrypted.
 
 - A reply that has been cleared from the screen cannot be read again.
 - Skydive can hide a reply when you switch to another app, and sometimes finishes without showing one. `send --wait` then says that there is no text reply. Try `sdctl read`, or ask again.
-- The screen has to be unlocked to send commands.
+- The screen has to be unlocked to send commands or to switch the microphone.
+- If you stop Skydive while it is still connecting the microphone, macOS can keep the microphone in use, even after you quit Skydive. `sdctl mic off` waits for the connection instead, so it can take a few seconds. To free a stuck microphone, log out or run `killall -9 replayd`, which also interrupts screen sharing and recording.
 - Text recognition can make mistakes, mostly where Skydive draws several notes on top of each other.
 - The first `read` after installing can take around 20 seconds while macOS prepares text recognition. After that it takes about a second.
 
 ## Safety and privacy
 
-Skydive controls your Mac and sends a live view of your screen to OpenAI while it works, and every command counts toward your plan's usage. Press <kbd>Esc</kbd> twice to stop it.
+Skydive controls your Mac and sends a live view of your screen to OpenAI while it works, and every command counts toward your plan's usage. While the microphone is on, it also sends what it hears, and that counts toward your usage even when nobody speaks. Press <kbd>Esc</kbd> twice to stop it.
 
 sdctl makes no network requests of its own. It keeps one capture of Skydive's overlay per display in `~/Library/Caches/sdctl`, to tell new replies from old ones, and replaces it with every `send`.
 
